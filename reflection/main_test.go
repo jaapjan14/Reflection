@@ -1,6 +1,9 @@
 package main
 
 import (
+	"bytes"
+	"io/ioutil"
+	"strings"
 	"github.com/h31/Reflection/qBT"
 	"github.com/hekmon/transmissionrpc"
 	log "github.com/sirupsen/logrus"
@@ -237,19 +240,19 @@ func TestSyncingRecentlyActive(t *testing.T) {
 	Check(err)
 
 	gock.New(apiAddr).
-		Post("/api/v2/torrents/resume").
+		Post("/api/v2/torrents/start").
 		MatchType("url").
 		BodyString("^hashes=842783e3005495d5d1637f5364b59343c7844707%7Ccf7da7ab4d4e6125567bd979994f13bb1f23dddd$").
 		Times(2).
 		Reply(200)
 	gock.New(apiAddr).
-		Post("/api/v2/torrents/resume").
+		Post("/api/v2/torrents/start").
 		MatchType("url").
 		BodyString("^hashes=842783e3005495d5d1637f5364b59343c7844707%7Ccf7da7ab4d4e6125567bd979994f13bb1f23dddd%7C7a1448be6d15bcde08ee9915350d0725775b73a3$").
 		Times(5).
 		Reply(200)
 	gock.New(apiAddr).
-		Post("/api/v2/torrents/resume").
+		Post("/api/v2/torrents/start").
 		MatchType("url").
 		BodyString("^hashes=842783e3005495d5d1637f5364b59343c7844707%7Ccf7da7ab4d4e6125567bd979994f13bb1f23dddd$").
 		Times(1).
@@ -310,7 +313,7 @@ func TestSyncingRecentlyActiveLong(t *testing.T) {
 	time.Sleep(qBT.RECENTLY_ACTIVE_TIMEOUT + 5*time.Second)
 
 	gock.New(apiAddr).
-		Post("/api/v2/torrents/resume").
+		Post("/api/v2/torrents/start").
 		MatchType("url").
 		BodyString("^hashes=$").
 		Reply(200)
@@ -318,7 +321,7 @@ func TestSyncingRecentlyActiveLong(t *testing.T) {
 	Check(err)
 
 	gock.New(apiAddr).
-		Post("/api/v2/torrents/resume").
+		Post("/api/v2/torrents/start").
 		MatchType("url").
 		BodyString("^hashes=7a1448be6d15bcde08ee9915350d0725775b73a3$").
 		Reply(200)
@@ -379,8 +382,8 @@ func TestTorrentAdd(t *testing.T) {
 
 	gock.New(apiAddr).
 		Post("/api/v2/torrents/add").
-		MatchType("form").
-		BodyString("Content-Disposition: form-data; name=\"urls\"").
+		MatchHeader("Content-Type", "^multipart/form-data").
+		AddMatcher(multipartBodyContains("Content-Disposition: form-data; name=\"urls\"")).
 		Reply(200)
 
 	magnet := "magnet:?xt=urn:btih:7a1448be6d15bcde08ee9915350d0725775b73a3&dn=xubuntu-18.04.2-desktop-amd64.iso&tr=http%3a%2f%2ftorrent.ubuntu.com%3a6969%2fannounce"
@@ -394,8 +397,8 @@ func TestTorrentAdd(t *testing.T) {
 
 	gock.New(apiAddr).
 		Post("/api/v2/torrents/add").
-		MatchType("form").
-		BodyString("Content-Disposition: form-data; name=\"sequentialDownload\"").
+		MatchHeader("Content-Type", "^multipart/form-data").
+		AddMatcher(multipartBodyContains("Content-Disposition: form-data; name=\"sequentialDownload\"")).
 		Reply(200)
 
 	location := "/home/user/+sf"
@@ -550,4 +553,20 @@ func setUpMocks(apiAddr string, hash string, name string) {
 		Persist().
 		Reply(200).
 		File("testdata/torrent_" + name + "_peers.json")
+}
+
+// multipartBodyContains matches a request whose raw body contains want.
+// gock's BodyString only inspects body types it knows, and multipart is not one.
+func multipartBodyContains(want string) gock.MatchFunc {
+	return func(req *http.Request, _ *gock.Request) (bool, error) {
+		if req.Body == nil {
+			return false, nil
+		}
+		body, err := ioutil.ReadAll(req.Body)
+		if err != nil {
+			return false, err
+		}
+		req.Body = ioutil.NopCloser(bytes.NewReader(body))
+		return strings.Contains(string(body), want), nil
+	}
 }

@@ -33,6 +33,7 @@ var (
 	cacheTimeout     = flag.Uint("cache-timeout", 15, "Cache timeout (in seconds)")
 	disableKeepAlive = flag.Bool("disable-keep-alive", false, "Disable HTTP Keep-Alive in requests (may be necessary for older qBittorrent versions)")
 	useSync          = flag.Bool("sync", true, "Use Sync endpoint (recommended)")
+	qbtTimeout       = flag.Duration("qbt-timeout", 30*time.Second, "Give up on a qBittorrent request after this long (0 = never)")
 )
 
 func init() {
@@ -40,7 +41,6 @@ func init() {
 	flag.BoolVar(debug, "d", false, "")
 	flag.StringVar(apiAddr, "r", "http://localhost:8080/", "")
 	flag.UintVar(port, "p", 9091, "")
-	flag.Parse()
 }
 
 var deprecatedFields = map[string]struct{}{
@@ -494,8 +494,8 @@ func MapPropsFiles(dst JsonMap, filesInfo []qBT.PropertiesFiles) {
 	dst["wanted"] = wanted
 }
 
-var propsCache = Cache{Timeout: time.Duration(*cacheTimeout) * time.Second}
-var trackersCache = Cache{Timeout: time.Duration(*cacheTimeout) * time.Second}
+var propsCache = Cache{Timeout: 15 * time.Second}
+var trackersCache = Cache{Timeout: 15 * time.Second}
 
 func TorrentGet(args json.RawMessage) (JsonMap, string) {
 	var req transmission.GetRequest
@@ -854,13 +854,9 @@ func UploadTorrent(metainfo *[]byte, urls *string, req *transmission.TorrentAddR
 		PutMIMEField(mime, "savepath", strippedLocation)
 	}
 
-	pausedWriter, err := mime.CreateFormField("paused")
-	Check(err)
-	if paused {
-		pausedWriter.Write([]byte("true"))
-	} else {
-		pausedWriter.Write([]byte("false"))
-	}
+	// qBittorrent 5 reads "stopped"; 4.x reads "paused". Send both.
+	PutMIMEField(mime, "stopped", strconv.FormatBool(paused))
+	PutMIMEField(mime, "paused", strconv.FormatBool(paused))
 	mime.CreateFormField("cookie")
 	mime.CreateFormField("label")
 
@@ -1120,12 +1116,32 @@ func TorrentSetLocation(args json.RawMessage) (JsonMap, string) {
 	return JsonMap{}, "success"
 }
 
+// safeHandler answers with a Transmission-style error instead of dropping the
+// connection when anything inside a request fails (qBittorrent unreachable,
+// timed out, or sent something unexpected).
+func safeHandler(w http.ResponseWriter, r *http.Request) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			log.Error("Request failed: ", rec)
+			body, _ := json.Marshal(JsonMap{"result": fmt.Sprintf("error: %v", rec), "arguments": JsonMap{}})
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.Write(body)
+		}
+	}()
+	handler(w, r)
+}
+
 func handler(w http.ResponseWriter, r *http.Request) {
 	var req transmission.RPCRequest
 	reqBody, err := ioutil.ReadAll(r.Body)
 	log.Debug("Got request ", string(reqBody))
-	err = json.Unmarshal(reqBody, &req)
-	Check(err)
+	if err == nil {
+		err = json.Unmarshal(reqBody, &req)
+	}
+	if err != nil || req.Method == "" {
+		http.Error(w, "Bad request: expected a Transmission RPC JSON body with a method", http.StatusBadRequest)
+		return
+	}
 
 	if !qBTConn.IsLoggedIn() {
 		var authOK = false
@@ -1169,7 +1185,8 @@ func handler(w http.ResponseWriter, r *http.Request) {
 	case "torrent-set-location":
 		resp, result = TorrentSetLocation(req.Arguments)
 	default:
-		log.Error("Unknown method: ", req.Method)
+		log.Warn("Unsupported method: ", req.Method)
+		resp, result = JsonMap{}, "method not supported by Reflection: "+req.Method
 	}
 	response := JsonMap{
 		"result":    result,
@@ -1190,6 +1207,10 @@ func handler(w http.ResponseWriter, r *http.Request) {
 }
 
 func main() {
+	flag.Parse()
+	propsCache.Timeout = time.Duration(*cacheTimeout) * time.Second
+	trackersCache.Timeout = time.Duration(*cacheTimeout) * time.Second
+
 	switch {
 	case *debug:
 		log.SetLevel(log.DebugLevel)
@@ -1204,14 +1225,14 @@ func main() {
 		tr := &http.Transport{
 			DisableKeepAlives: true,
 		}
-		cl = &http.Client{Transport: tr}
+		cl = &http.Client{Transport: tr, Timeout: *qbtTimeout}
 	} else {
-		cl = &http.Client{}
+		cl = &http.Client{Timeout: *qbtTimeout}
 	}
 	qBTConn.Init(*apiAddr, cl, *useSync)
 
-	http.HandleFunc("/transmission/rpc", handler)
-	http.HandleFunc("/rpc", handler)
+	http.HandleFunc("/transmission/rpc", safeHandler)
+	http.HandleFunc("/rpc", safeHandler)
 	http.Handle("/", http.FileServer(http.Dir("web/")))
 	err := http.ListenAndServe(fmt.Sprintf(":%d", *port), nil)
 	Check(err)

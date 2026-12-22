@@ -1,7 +1,9 @@
 package qBT
 
 import (
+	"bytes"
 	"encoding/json"
+	"fmt"
 	"github.com/iancoleman/orderedmap"
 	log "github.com/sirupsen/logrus"
 	"io"
@@ -35,6 +37,8 @@ func checkAndLog(e error, payload []byte) {
 type Auth struct {
 	LoggedIn bool
 	Cookie   http.Cookie
+	username string
+	password string
 }
 
 type Hash string
@@ -48,6 +52,7 @@ const (
 var RECENTLY_ACTIVE_TIMEOUT = 60 * time.Second
 
 type Connection struct {
+	authMu       sync.Mutex
 	addr         *url.URL
 	client       *http.Client
 	auth         Auth
@@ -171,7 +176,9 @@ func (q *Connection) Init(baseUrl string, client *http.Client, useSync bool) {
 	q.TorrentsList.hashIds = make(map[ID]Hash)
 	q.TorrentsList.useSync = useSync
 	q.TorrentsList.rid = 0
-	q.auth.LoggedIn = false
+	q.authMu.Lock()
+	q.auth = Auth{}
+	q.authMu.Unlock()
 
 	apiAddr, _ := url.Parse("api/v2/")
 	parsedBaseAddr, _ := url.Parse(baseUrl)
@@ -180,6 +187,8 @@ func (q *Connection) Init(baseUrl string, client *http.Client, useSync bool) {
 }
 
 func (q *Connection) IsLoggedIn() bool {
+	q.authMu.Lock()
+	defer q.authMu.Unlock()
 	return q.auth.LoggedIn
 }
 
@@ -349,32 +358,74 @@ func (q *Connection) GetPropsFiles(hash Hash) (files []PropertiesFiles) {
 }
 
 func (q *Connection) DoGET(url string) []byte {
-	req, err := http.NewRequest("GET", url, nil)
-	check(err)
-	if q.auth.Cookie.Name != "" {
-		req.AddCookie(&q.auth.Cookie)
-	}
-
-	resp, err := q.client.Do(req)
-	check(err)
-	defer resp.Body.Close()
-	data, err := ioutil.ReadAll(resp.Body)
-	return data
+	return q.doRequest("GET", url, "", nil)
 }
 
 func (q *Connection) DoPOST(url string, contentType string, body io.Reader) []byte {
-	req, err := http.NewRequest("POST", url, body)
+	var payload []byte
+	if body != nil {
+		var err error
+		payload, err = ioutil.ReadAll(body)
+		check(err)
+	}
+	return q.doRequest("POST", url, contentType, payload)
+}
+
+// doRequest sends one request to qBittorrent. If qBittorrent answers 403
+// (session expired) and we logged in before, it logs in again with the same
+// credentials and retries once. Transport errors and timeouts panic; the RPC
+// handler turns that into an error reply for the client.
+func (q *Connection) doRequest(method, url, contentType string, payload []byte) []byte {
+	status, data := q.send(method, url, contentType, payload)
+	if status == http.StatusForbidden && q.relogin() {
+		status, data = q.send(method, url, contentType, payload)
+	}
+	if status == http.StatusForbidden {
+		panic(fmt.Sprintf("qBittorrent refused %s %s: 403 Forbidden (session expired or not allowed)", method, url))
+	}
+	return data
+}
+
+func (q *Connection) send(method, url, contentType string, payload []byte) (int, []byte) {
+	var body io.Reader
+	if payload != nil {
+		body = bytes.NewReader(payload)
+	}
+	req, err := http.NewRequest(method, url, body)
 	check(err)
-	req.Header.Set("Content-Type", contentType)
-	if q.auth.Cookie.Name != "" {
-		req.AddCookie(&q.auth.Cookie)
+	if contentType != "" {
+		req.Header.Set("Content-Type", contentType)
+	}
+	if cookie := q.currentCookie(); cookie.Name != "" {
+		req.AddCookie(&cookie)
 	}
 
 	resp, err := q.client.Do(req)
 	check(err)
 	defer resp.Body.Close()
 	data, err := ioutil.ReadAll(resp.Body)
-	return data
+	check(err)
+	return resp.StatusCode, data
+}
+
+func (q *Connection) currentCookie() http.Cookie {
+	q.authMu.Lock()
+	defer q.authMu.Unlock()
+	return q.auth.Cookie
+}
+
+// relogin repeats the last successful login. It returns false if we never
+// logged in, or if logging in again fails (then the client is asked to log in).
+func (q *Connection) relogin() bool {
+	q.authMu.Lock()
+	had, user, pass := q.auth.LoggedIn, q.auth.username, q.auth.password
+	q.auth.LoggedIn = false
+	q.authMu.Unlock()
+	if !had {
+		return false
+	}
+	log.Info("qBittorrent session expired, logging in again")
+	return q.Login(user, pass)
 }
 
 func (q *Connection) PostForm(url string, data url.Values) []byte {
@@ -382,13 +433,20 @@ func (q *Connection) PostForm(url string, data url.Values) []byte {
 }
 
 func (q *Connection) Login(username, password string) bool {
-	resp, err := http.PostForm(q.MakeRequestURL("auth/login"),
+	resp, err := q.client.PostForm(q.MakeRequestURL("auth/login"),
 		url.Values{"username": {username}, "password": {password}})
 	check(err)
 	defer resp.Body.Close()
 	body, _ := ioutil.ReadAll(resp.Body)
-	q.auth.LoggedIn, q.auth.Cookie = loginResult(resp.StatusCode, body, resp.Cookies())
-	return q.auth.LoggedIn
+	ok, cookie := loginResult(resp.StatusCode, body, resp.Cookies())
+
+	q.authMu.Lock()
+	defer q.authMu.Unlock()
+	q.auth.LoggedIn, q.auth.Cookie = ok, cookie
+	if ok {
+		q.auth.username, q.auth.password = username, password
+	}
+	return ok
 }
 
 // loginResult decides whether an auth/login response means success.

@@ -3,6 +3,7 @@ package main
 import (
 	"io/ioutil"
 	"net/http"
+	"time"
 )
 
 type JsonMap map[string]interface{}
@@ -30,10 +31,11 @@ func DoGetWithCookies(path string, cookies *string) []byte {
 		header.Add("Cookie", *cookies)
 		httpReq.Header = header
 	}
-	cl := &http.Client{}
+	cl := &http.Client{Timeout: 60 * time.Second}
 	resp, err := cl.Do(httpReq)
 	Check(err)
 	defer resp.Body.Close()
 	data, err := ioutil.ReadAll(resp.Body)
+	Check(err)
 	return data
 }
