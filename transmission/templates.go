@@ -20,7 +20,7 @@ var SessionGetBase = JsonMap{
 	"queue-stalled-enabled":        true,
 	"queue-stalled-minutes":        30,
 	"rename-partial-files":         true,
-	"rpc-version":                  15,
+	"rpc-version":                  16, // 16 = labels
 	"rpc-version-minimum":          1,
 	"script-torrent-done-enabled":  false,
 	"script-torrent-done-filename": "",

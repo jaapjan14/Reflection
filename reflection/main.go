@@ -19,6 +19,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -854,6 +855,16 @@ func UploadTorrent(metainfo *[]byte, urls *string, req *transmission.TorrentAddR
 		PutMIMEField(mime, "savepath", strippedLocation)
 	}
 
+	if req.Labels != nil {
+		category, tags := splitLabels(*req.Labels, qBTConn.Categories())
+		if category != "" {
+			PutMIMEField(mime, "category", category)
+		}
+		if len(tags) > 0 {
+			PutMIMEField(mime, "tags", strings.Join(tags, ","))
+		}
+	}
+
 	// qBittorrent 5 reads "stopped"; 4.x reads "paused". Send both.
 	PutMIMEField(mime, "stopped", strconv.FormatBool(paused))
 	PutMIMEField(mime, "paused", strconv.FormatBool(paused))
@@ -990,11 +1001,32 @@ func TorrentAdd(args json.RawMessage) (JsonMap, string) {
 func TorrentSet(args json.RawMessage) (JsonMap, string) {
 	var req struct {
 		Ids            *json.RawMessage
-		Files_wanted   *[]int `json:"files-wanted"`
-		Files_unwanted *[]int `json:"files-unwanted"`
+		Files_wanted   *[]int    `json:"files-wanted"`
+		Files_unwanted *[]int    `json:"files-unwanted"`
+		Labels         *[]string `json:"labels"`
 	}
 	err := json.Unmarshal(args, &req)
 	Check(err)
+
+	var fields map[string]json.RawMessage
+	Check(json.Unmarshal(args, &fields))
+	var unsupported []string
+	for name := range fields {
+		switch name {
+		case "ids", "files-wanted", "files-unwanted", "labels":
+		default:
+			unsupported = append(unsupported, name)
+		}
+	}
+	sort.Strings(unsupported)
+
+	if req.Labels != nil {
+		torrents := parseIDsField(req.Ids)
+		category, tags := splitLabels(*req.Labels, qBTConn.Categories())
+		log.WithFields(log.Fields{"category": category, "tags": tags}).Debug("Setting labels")
+		qBTConn.SetCategory(torrents, category)
+		qBTConn.ReplaceTags(torrents, tags)
+	}
 
 	if req.Files_wanted != nil || req.Files_unwanted != nil {
 		torrents := parseIDsField(req.Ids)
@@ -1031,7 +1063,42 @@ func TorrentSet(args json.RawMessage) (JsonMap, string) {
 		}
 	}
 
-	return JsonMap{}, "success" // TODO
+	if len(unsupported) > 0 {
+		log.Warn("torrent-set: not supported: ", unsupported)
+		return JsonMap{}, "not supported by Reflection: " + strings.Join(unsupported, ", ")
+	}
+	return JsonMap{}, "success"
+}
+
+// splitLabels maps Transmission labels onto qBittorrent: a label that names an
+// existing category becomes the torrent's category, every other label a tag.
+// No category label clears the category. Only one category fits, so a second
+// category label is dropped. Matching ignores case; empty labels and
+// duplicates are skipped.
+func splitLabels(labels []string, categories []string) (category string, tags []string) {
+	byLower := make(map[string]string, len(categories))
+	for _, c := range categories {
+		byLower[strings.ToLower(c)] = c
+	}
+	seen := map[string]bool{}
+	for _, label := range labels {
+		label = strings.TrimSpace(label)
+		key := strings.ToLower(label)
+		if label == "" || seen[key] {
+			continue
+		}
+		seen[key] = true
+		if c, isCategory := byLower[key]; isCategory {
+			if category == "" {
+				category = c
+			} else {
+				log.Warn("Only one category per torrent; ignoring label ", label)
+			}
+			continue
+		}
+		tags = append(tags, label)
+	}
+	return
 }
 
 var additionalArgumentsRegexp = regexp.MustCompile("([+\\-])([sfh]+)$")

@@ -28,6 +28,7 @@ type TorrentAddRequest struct {
 	Priority_high     *[]JsonMap   //    indices of high-priority file(s)
 	Priority_low      *[]JsonMap   //    indices of low-priority file(s)
 	Priority_normal   *[]JsonMap   //    indices of normal-priority file(s)
+	Labels            *[]string    //   labels: existing qBittorrent category and/or tags
 }
 
 type PeerInfo struct {

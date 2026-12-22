@@ -293,6 +293,35 @@ func (q *Connection) UpdateTorrentsList() {
 	}
 }
 
+// Categories returns the names of the categories defined in qBittorrent.
+func (q *Connection) Categories() []string {
+	var cats map[string]json.RawMessage
+	data := q.DoGET(q.MakeRequestURL("torrents/categories"))
+	check(json.Unmarshal(data, &cats))
+	names := make([]string, 0, len(cats))
+	for name := range cats {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
+}
+
+// SetCategory sets (or with "" clears) the category of the given torrents.
+func (q *Connection) SetCategory(torrents TorrentInfoList, category string) {
+	q.PostForm(q.MakeRequestURL("torrents/setCategory"),
+		url.Values{"hashes": {torrents.ConcatenateHashes()}, "category": {category}})
+}
+
+// ReplaceTags removes all tags from the given torrents, then adds tags.
+func (q *Connection) ReplaceTags(torrents TorrentInfoList, tags []string) {
+	hashes := torrents.ConcatenateHashes()
+	q.PostForm(q.MakeRequestURL("torrents/removeTags"), url.Values{"hashes": {hashes}})
+	if len(tags) > 0 {
+		q.PostForm(q.MakeRequestURL("torrents/addTags"),
+			url.Values{"hashes": {hashes}, "tags": {strings.Join(tags, ",")}})
+	}
+}
+
 func (q *Connection) AddNewCategory(category string) {
 	// qBT 5.x requires POST for createCategory
 	q.PostForm(q.MakeRequestURL("torrents/createCategory"), url.Values{"category": {category}})
