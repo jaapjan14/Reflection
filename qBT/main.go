@@ -351,7 +351,9 @@ func (q *Connection) GetPropsFiles(hash Hash) (files []PropertiesFiles) {
 func (q *Connection) DoGET(url string) []byte {
 	req, err := http.NewRequest("GET", url, nil)
 	check(err)
-	req.AddCookie(&q.auth.Cookie)
+	if q.auth.Cookie.Name != "" {
+		req.AddCookie(&q.auth.Cookie)
+	}
 
 	resp, err := q.client.Do(req)
 	check(err)
@@ -364,7 +366,9 @@ func (q *Connection) DoPOST(url string, contentType string, body io.Reader) []by
 	req, err := http.NewRequest("POST", url, body)
 	check(err)
 	req.Header.Set("Content-Type", contentType)
-	req.AddCookie(&q.auth.Cookie)
+	if q.auth.Cookie.Name != "" {
+		req.AddCookie(&q.auth.Cookie)
+	}
 
 	resp, err := q.client.Do(req)
 	check(err)
@@ -381,17 +385,35 @@ func (q *Connection) Login(username, password string) bool {
 	resp, err := http.PostForm(q.MakeRequestURL("auth/login"),
 		url.Values{"username": {username}, "password": {password}})
 	check(err)
-	for _, value := range resp.Cookies() {
-		if value != nil {
-			cookie := *value
-			if cookie.Name == "SID" {
-				q.auth.LoggedIn = true
-				q.auth.Cookie = cookie
-				break
-			}
+	defer resp.Body.Close()
+	body, _ := ioutil.ReadAll(resp.Body)
+	q.auth.LoggedIn, q.auth.Cookie = loginResult(resp.StatusCode, body, resp.Cookies())
+	return q.auth.LoggedIn
+}
+
+// loginResult decides whether an auth/login response means success.
+// qBittorrent up to 5.2 answers 200 "Ok." with a cookie named SID.
+// qBittorrent 5.3 can answer 204 with no body, and with no cookie at all when
+// the client's address is in the auth bypass whitelist. The cookie name may
+// also differ (e.g. QBT_SID_<port>), so take any cookie whose name contains SID.
+func loginResult(status int, body []byte, cookies []*http.Cookie) (bool, http.Cookie) {
+	var sid http.Cookie
+	for _, c := range cookies {
+		if c != nil && strings.Contains(strings.ToUpper(c.Name), "SID") {
+			sid = *c
+			break
 		}
 	}
-	return q.auth.LoggedIn
+	text := strings.TrimSpace(string(body))
+	switch {
+	case status == http.StatusNoContent:
+		return true, sid
+	case status == http.StatusOK && text == "Fails.":
+		return false, http.Cookie{}
+	case status == http.StatusOK && (text == "Ok." || sid.Name != ""):
+		return true, sid
+	}
+	return false, http.Cookie{}
 }
 
 func (q *Connection) PostWithHashes(path string, torrents TorrentInfoList) {
