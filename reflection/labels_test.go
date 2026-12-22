@@ -107,8 +107,8 @@ func TestTorrentSetEmptyLabelsClears(t *testing.T) {
 func TestTorrentSetUnsupportedFieldSaysSo(t *testing.T) {
 	f := &labelQBT{}
 	srv := startLabelFake(t, f)
-	_, out := rpc(t, &httptest.Server{URL: srv}, `{"method":"torrent-set","arguments":{"ids":["`+testHash+`"],"uploadLimit":100,"labels":["auto"]}}`)
-	if out["result"] != "not supported by Reflection: uploadLimit" {
+	_, out := rpc(t, &httptest.Server{URL: srv}, `{"method":"torrent-set","arguments":{"ids":["`+testHash+`"],"trackerAdd":["http://tracker.invalid/announce"],"labels":["auto"]}}`)
+	if out["result"] != "not supported by Reflection: trackerAdd" {
 		t.Errorf("result = %v", out["result"])
 	}
 	if len(f.calls) != 3 { // labels still applied

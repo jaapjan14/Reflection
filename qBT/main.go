@@ -322,6 +322,88 @@ func (q *Connection) ReplaceTags(torrents TorrentInfoList, tags []string) {
 	}
 }
 
+// SetPreferences changes qBittorrent preferences (only the keys given).
+func (q *Connection) SetPreferences(prefs map[string]interface{}) {
+	data, err := json.Marshal(prefs)
+	check(err)
+	q.PostForm(q.MakeRequestURL("app/setPreferences"), url.Values{"json": {string(data)}})
+}
+
+// AltSpeedEnabled reports whether qBittorrent's alternative speed limits are on.
+func (q *Connection) AltSpeedEnabled() bool {
+	return strings.TrimSpace(string(q.DoGET(q.MakeRequestURL("transfer/speedLimitsMode")))) == "1"
+}
+
+func (q *Connection) SetAltSpeedEnabled(on bool) {
+	mode := "0"
+	if on {
+		mode = "1"
+	}
+	q.PostForm(q.MakeRequestURL("transfer/setSpeedLimitsMode"), url.Values{"mode": {mode}})
+}
+
+// SetTorrentSpeedLimit sets a per-torrent limit in bytes/s (0 = unlimited).
+// direction is "Upload" or "Download".
+func (q *Connection) SetTorrentSpeedLimit(torrents TorrentInfoList, direction string, bytesPerSec int64) {
+	q.PostForm(q.MakeRequestURL("torrents/set"+direction+"Limit"),
+		url.Values{"hashes": {torrents.ConcatenateHashes()}, "limit": {strconv.FormatInt(bytesPerSec, 10)}})
+}
+
+// ShareLimits is the set qBittorrent's setShareLimits needs, all at once.
+type ShareLimits struct {
+	Ratio           float64
+	SeedingMinutes  int
+	InactiveMinutes int
+	Mode, Action    string
+}
+
+func (q *Connection) SetShareLimits(torrents TorrentInfoList, l ShareLimits) {
+	q.PostForm(q.MakeRequestURL("torrents/setShareLimits"), url.Values{
+		"hashes":                   {torrents.ConcatenateHashes()},
+		"ratioLimit":               {strconv.FormatFloat(l.Ratio, 'f', -1, 64)},
+		"seedingTimeLimit":         {strconv.Itoa(l.SeedingMinutes)},
+		"inactiveSeedingTimeLimit": {strconv.Itoa(l.InactiveMinutes)},
+		"shareLimitsMode":          {l.Mode},
+		"shareLimitAction":         {l.Action},
+	})
+}
+
+// FreshTorrentInfo fetches the given torrents straight from qBittorrent and
+// checks that the limit fields are present, so callers never mistake a missing
+// value for 0 (a seeding-time limit of 0 would stop a torrent at once).
+func (q *Connection) FreshTorrentInfo(torrents TorrentInfoList) TorrentInfoList {
+	params := map[string]string{"hashes": torrents.ConcatenateHashes()}
+	if len(torrents) > 100 { // keep the URL short: fetch everything, filter below
+		params = map[string]string{}
+	}
+	data := q.DoGET(q.MakeRequestURLWithParam("torrents/info", params))
+	var raw []map[string]json.RawMessage
+	check(json.Unmarshal(data, &raw))
+	for _, item := range raw {
+		for _, key := range []string{"up_limit", "dl_limit", "ratio_limit", "seeding_time_limit", "inactive_seeding_time_limit"} {
+			if _, ok := item[key]; !ok {
+				panic("qBittorrent did not report " + key + "; not changing limits")
+			}
+		}
+	}
+	var all TorrentInfoList
+	check(json.Unmarshal(data, &all))
+	wanted := map[Hash]bool{}
+	for _, t := range torrents {
+		wanted[t.Hash] = true
+	}
+	var fresh TorrentInfoList
+	for _, t := range all {
+		if wanted[t.Hash] {
+			fresh = append(fresh, t)
+		}
+	}
+	if len(fresh) != len(torrents) {
+		panic(fmt.Sprintf("asked qBittorrent for %d torrents, got %d; not changing limits", len(torrents), len(fresh)))
+	}
+	return fresh
+}
+
 func (q *Connection) AddNewCategory(category string) {
 	// qBT 5.x requires POST for createCategory
 	q.PostForm(q.MakeRequestURL("torrents/createCategory"), url.Values{"category": {category}})

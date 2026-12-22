@@ -18,6 +18,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/url"
+	"reflect"
 	"regexp"
 	"sort"
 	"strconv"
@@ -194,6 +195,17 @@ func MapTorrentList(dst JsonMap, src *qBT.TorrentInfo) {
 		}
 	}
 	dst["labels"] = labels
+
+	dst["uploadLimited"] = src.Up_limit > 0
+	dst["uploadLimit"] = toKB(src.Up_limit)
+	dst["downloadLimited"] = src.Dl_limit > 0
+	dst["downloadLimit"] = toKB(src.Dl_limit)
+	dst["seedRatioMode"], dst["seedRatioLimit"] = limitToTR(src.Ratio_limit)
+	idleMode, idleLimit := limitToTR(float64(src.Inactive_seeding_time_limit))
+	dst["seedIdleMode"], dst["seedIdleLimit"] = idleMode, int(idleLimit)
+	if src.Priority > 0 {
+		dst["queuePosition"] = src.Priority - 1 // qBittorrent counts from 1
+	}
 	
 	if src.State == "metaDL" {
 		dst["metadataPercentComplete"] = 0
@@ -338,21 +350,7 @@ func MapPropsGeneral(dst JsonMap, propGeneral qBT.PropertiesGeneral) {
 	}
 	dst["corruptEver"] = propGeneral.Total_wasted
 
-	if propGeneral.Up_limit >= 0 {
-		dst["uploadLimited"] = true
-		dst["uploadLimit"] = propGeneral.Up_limit
-	} else {
-		dst["uploadLimited"] = false
-		dst["uploadLimit"] = 0
-	}
-
-	if propGeneral.Dl_limit >= 0 {
-		dst["downloadLimited"] = true
-		dst["downloadLimit"] = propGeneral.Dl_limit // TODO: Kb/s?
-	} else {
-		dst["downloadLimited"] = false
-		dst["downloadLimit"] = 0
-	}
+	// Speed limits come from the torrent list (MapTorrentList).
 
 	dst["maxConnectedPeers"] = propGeneral.Nb_connections_limit
 	dst["peer-limit"] = propGeneral.Nb_connections_limit // TODO: What's it?
@@ -527,8 +525,7 @@ func TorrentGet(args json.RawMessage) (JsonMap, string) {
 			"comment", "dateCreated", "creator",
 			"haveValid", "downloadedEver",
 			"uploadedEver", "peersConnected", "peersFrom",
-			"corruptEver", "uploadLimited", "uploadLimit", "downloadLimited",
-			"downloadLimit", "maxConnectedPeers", "peer-limit":
+			"corruptEver", "maxConnectedPeers", "peer-limit":
 			propsGeneralNeeded = true
 		case "pieces":
 			piecesNeeded = true
@@ -581,7 +578,11 @@ func TorrentGet(args json.RawMessage) (JsonMap, string) {
 		}
 
 		translated["id"] = id
-		translated["queuePosition"] = i + 1
+		if torrentItem.Priority > 0 { // qBittorrent queueing on: its real position
+			translated["queuePosition"] = torrentItem.Priority - 1
+		} else { // queueing off: list order, as before
+			translated["queuePosition"] = i + 1
+		}
 		// TODO: Check it once
 		for _, field := range fields {
 			if _, ok := translated[field]; !ok {
@@ -637,19 +638,15 @@ func SessionGet() (JsonMap, string) {
 
 	prefs := qBTConn.GetPreferences()
 	session["download-dir"] = prefs.Save_path
-	session["speed-limit-down"] = prefs.Dl_limit / 1024
-	session["speed-limit-up"] = prefs.Up_limit / 1024
-	if prefs.Dl_limit == -1 {
-		session["speed-limit-down-enabled"] = false
-	} else {
-		session["speed-limit-down-enabled"] = true
-	}
-
-	if prefs.Up_limit == -1 {
-		session["speed-limit-up-enabled"] = false
-	} else {
-		session["speed-limit-up-enabled"] = true
-	}
+	// qBittorrent: bytes/s, 0 (or -1) = no limit. Transmission: kB/s (speed-bytes
+	// 1000) plus a separate on/off flag.
+	session["speed-limit-down"] = toKB(int64(prefs.Dl_limit))
+	session["speed-limit-up"] = toKB(int64(prefs.Up_limit))
+	session["speed-limit-down-enabled"] = prefs.Dl_limit > 0
+	session["speed-limit-up-enabled"] = prefs.Up_limit > 0
+	session["alt-speed-down"] = toKB(int64(prefs.Alt_dl_limit))
+	session["alt-speed-up"] = toKB(int64(prefs.Alt_up_limit))
+	session["alt-speed-enabled"] = qBTConn.AltSpeedEnabled()
 
 	session["peer-limit-global"] = prefs.Max_connec
 	session["peer-limit-per-torrent"] = prefs.Max_connec_per_torrent
@@ -1014,11 +1011,17 @@ func TorrentSet(args json.RawMessage) (JsonMap, string) {
 	for name := range fields {
 		switch name {
 		case "ids", "files-wanted", "files-unwanted", "labels":
+		case "uploadLimit", "uploadLimited", "downloadLimit", "downloadLimited",
+			"seedRatioLimit", "seedRatioMode", "seedIdleLimit", "seedIdleMode":
 		default:
 			unsupported = append(unsupported, name)
 		}
 	}
 	sort.Strings(unsupported)
+	if len(unsupported) > 0 {
+		unsupported = dropUnchangedTorrentFields(parseIDsField(req.Ids), fields, unsupported)
+	}
+	applyTorrentLimits(parseIDsField(req.Ids), fields)
 
 	if req.Labels != nil {
 		torrents := parseIDsField(req.Ids)
@@ -1251,6 +1254,14 @@ func handler(w http.ResponseWriter, r *http.Request) {
 		resp, result = TorrentSet(req.Arguments)
 	case "torrent-set-location":
 		resp, result = TorrentSetLocation(req.Arguments)
+	case "session-set":
+		resp, result = SessionSet(req.Arguments)
+	case "torrent-reannounce":
+		torrents := parseActionArgument(req.Arguments)
+		qBTConn.PostWithHashes("torrents/reannounce", torrents)
+		resp, result = JsonMap{}, "success"
+	case "queue-move-top", "queue-move-up", "queue-move-down", "queue-move-bottom":
+		resp, result = QueueMove(req.Method, req.Arguments)
 	default:
 		log.Warn("Unsupported method: ", req.Method)
 		resp, result = JsonMap{}, "method not supported by Reflection: "+req.Method
@@ -1303,4 +1314,275 @@ func main() {
 	http.Handle("/", http.FileServer(http.Dir("web/")))
 	err := http.ListenAndServe(fmt.Sprintf(":%d", *port), nil)
 	Check(err)
+}
+
+const kB = 1000 // session-get advertises speed-bytes = 1000
+
+func toKB(bytesPerSec int64) int64 {
+	if bytesPerSec <= 0 {
+		return 0
+	}
+	return bytesPerSec / kB
+}
+
+// limitToTR turns a qBittorrent share limit (-2 global, -1 unlimited, else a
+// value) into a Transmission mode (0 global, 1 this torrent, 2 unlimited).
+func limitToTR(v float64) (mode int, limit float64) {
+	switch {
+	case v <= -2:
+		return 0, 0
+	case v < 0:
+		return 2, 0
+	}
+	return 1, v
+}
+
+func trToLimit(mode int, limit float64) float64 {
+	switch mode {
+	case 0:
+		return -2
+	case 2:
+		return -1
+	}
+	return limit
+}
+
+func fieldNumber(fields map[string]json.RawMessage, key string) (float64, bool) {
+	raw, ok := fields[key]
+	if !ok {
+		return 0, false
+	}
+	var v float64
+	if err := json.Unmarshal(raw, &v); err != nil {
+		var b bool // some clients send booleans for modes/flags
+		Check(json.Unmarshal(raw, &b))
+		if b {
+			v = 1
+		}
+	}
+	return v, true
+}
+
+func fieldBool(fields map[string]json.RawMessage, key string) (bool, bool) {
+	raw, ok := fields[key]
+	if !ok {
+		return false, false
+	}
+	var b bool
+	if err := json.Unmarshal(raw, &b); err != nil {
+		var n float64
+		Check(json.Unmarshal(raw, &n))
+		b = n != 0
+	}
+	return b, true
+}
+
+// newSpeedLimit merges a Transmission (limit kB/s, enabled) change into a
+// qBittorrent bytes/s limit. Returns the new limit (0 = unlimited).
+func newSpeedLimit(current int64, fields map[string]json.RawMessage, limitKey, enabledKey string) int64 {
+	if current < 0 {
+		current = 0
+	}
+	enabled, value := current > 0, toKB(current)
+	if b, ok := fieldBool(fields, enabledKey); ok {
+		enabled = b
+	}
+	if n, ok := fieldNumber(fields, limitKey); ok {
+		value = int64(n)
+	}
+	if !enabled || value <= 0 {
+		return 0
+	}
+	return value * kB
+}
+
+// applyTorrentLimits applies per-torrent speed and share limits, batching
+// torrents that end up with the same values into one qBittorrent call.
+func applyTorrentLimits(torrents qBT.TorrentInfoList, fields map[string]json.RawMessage) {
+	has := func(keys ...string) bool {
+		for _, k := range keys {
+			if _, ok := fields[k]; ok {
+				return true
+			}
+		}
+		return false
+	}
+	speed := has("uploadLimit", "uploadLimited", "downloadLimit", "downloadLimited")
+	share := has("seedRatioLimit", "seedRatioMode", "seedIdleLimit", "seedIdleMode")
+	if (!speed && !share) || len(torrents) == 0 {
+		return
+	}
+	fresh := qBTConn.FreshTorrentInfo(torrents)
+
+	up, down := map[int64]qBT.TorrentInfoList{}, map[int64]qBT.TorrentInfoList{}
+	limits := map[qBT.ShareLimits]qBT.TorrentInfoList{}
+	for _, t := range fresh {
+		if has("uploadLimit", "uploadLimited") {
+			if n := newSpeedLimit(t.Up_limit, fields, "uploadLimit", "uploadLimited"); n != max64(t.Up_limit, 0) {
+				up[n] = append(up[n], t)
+			}
+		}
+		if has("downloadLimit", "downloadLimited") {
+			if n := newSpeedLimit(t.Dl_limit, fields, "downloadLimit", "downloadLimited"); n != max64(t.Dl_limit, 0) {
+				down[n] = append(down[n], t)
+			}
+		}
+		if share {
+			cur := qBT.ShareLimits{
+				Ratio: t.Ratio_limit, SeedingMinutes: t.Seeding_time_limit, InactiveMinutes: t.Inactive_seeding_time_limit,
+				Mode: orDefault(t.Share_limits_mode), Action: orDefault(t.Share_limit_action),
+			}
+			next := cur
+			mode, limit := limitToTR(cur.Ratio)
+			if n, ok := fieldNumber(fields, "seedRatioMode"); ok {
+				mode = int(n)
+			}
+			if n, ok := fieldNumber(fields, "seedRatioLimit"); ok {
+				limit = n
+			}
+			next.Ratio = trToLimit(mode, limit)
+			idleMode, idle := limitToTR(float64(cur.InactiveMinutes))
+			if n, ok := fieldNumber(fields, "seedIdleMode"); ok {
+				idleMode = int(n)
+			}
+			if n, ok := fieldNumber(fields, "seedIdleLimit"); ok {
+				idle = n
+			}
+			next.InactiveMinutes = int(trToLimit(idleMode, idle))
+			if next != cur {
+				limits[next] = append(limits[next], t)
+			}
+		}
+	}
+	for n, ts := range up {
+		qBTConn.SetTorrentSpeedLimit(ts, "Upload", n)
+	}
+	for n, ts := range down {
+		qBTConn.SetTorrentSpeedLimit(ts, "Download", n)
+	}
+	for l, ts := range limits {
+		qBTConn.SetShareLimits(ts, l)
+	}
+}
+
+func max64(a, b int64) int64 {
+	if a > b {
+		return a
+	}
+	return b
+}
+
+func orDefault(s string) string {
+	if s == "" {
+		return "Default"
+	}
+	return s
+}
+
+// sameJSON compares a client-sent value with what Reflection reports.
+func sameJSON(raw json.RawMessage, reported interface{}) bool {
+	var a, b interface{}
+	if json.Unmarshal(raw, &a) != nil {
+		return false
+	}
+	data, err := json.Marshal(reported)
+	if err != nil || json.Unmarshal(data, &b) != nil {
+		return false
+	}
+	return reflect.DeepEqual(a, b)
+}
+
+// dropUnchangedTorrentFields removes fields Reflection can't change but whose
+// value the client sent back unchanged (a Properties dialog sends everything).
+func dropUnchangedTorrentFields(torrents qBT.TorrentInfoList, fields map[string]json.RawMessage, names []string) []string {
+	var left []string
+	for _, name := range names {
+		unchanged := len(torrents) > 0
+		for _, t := range torrents {
+			reported := JsonMap{}
+			MapTorrentList(reported, t)
+			if name == "peer-limit" || name == "maxConnectedPeers" {
+				MapPropsGeneral(reported, qBTConn.GetPropsGeneral(t.Hash))
+			}
+			if v, ok := reported[name]; !ok || !sameJSON(fields[name], v) {
+				unchanged = false
+				break
+			}
+		}
+		if !unchanged {
+			left = append(left, name)
+		}
+	}
+	return left
+}
+
+// SessionSet applies global speed limits and the alternative-speed (turtle)
+// switch. Other fields are accepted if unchanged, otherwise reported.
+func SessionSet(args json.RawMessage) (JsonMap, string) {
+	var fields map[string]json.RawMessage
+	Check(json.Unmarshal(args, &fields))
+	prefs := qBTConn.GetPreferences()
+
+	changes := map[string]interface{}{}
+	if _, a := fields["speed-limit-down"]; a || fields["speed-limit-down-enabled"] != nil {
+		if n := newSpeedLimit(int64(prefs.Dl_limit), fields, "speed-limit-down", "speed-limit-down-enabled"); n != max64(int64(prefs.Dl_limit), 0) {
+			changes["dl_limit"] = n
+		}
+	}
+	if _, a := fields["speed-limit-up"]; a || fields["speed-limit-up-enabled"] != nil {
+		if n := newSpeedLimit(int64(prefs.Up_limit), fields, "speed-limit-up", "speed-limit-up-enabled"); n != max64(int64(prefs.Up_limit), 0) {
+			changes["up_limit"] = n
+		}
+	}
+	if n, ok := fieldNumber(fields, "alt-speed-down"); ok && int64(n)*kB != max64(int64(prefs.Alt_dl_limit), 0) {
+		changes["alt_dl_limit"] = max64(int64(n), 0) * kB
+	}
+	if n, ok := fieldNumber(fields, "alt-speed-up"); ok && int64(n)*kB != max64(int64(prefs.Alt_up_limit), 0) {
+		changes["alt_up_limit"] = max64(int64(n), 0) * kB
+	}
+	if len(changes) > 0 {
+		log.WithField("changes", changes).Info("Setting qBittorrent speed limits")
+		qBTConn.SetPreferences(changes)
+	}
+	if on, ok := fieldBool(fields, "alt-speed-enabled"); ok && on != qBTConn.AltSpeedEnabled() {
+		qBTConn.SetAltSpeedEnabled(on)
+	}
+
+	handled := map[string]bool{"speed-limit-down": true, "speed-limit-down-enabled": true, "speed-limit-up": true,
+		"speed-limit-up-enabled": true, "alt-speed-down": true, "alt-speed-up": true, "alt-speed-enabled": true}
+	var unsupported []string
+	var current JsonMap
+	for name, raw := range fields {
+		if handled[name] {
+			continue
+		}
+		if current == nil {
+			current, _ = SessionGet()
+		}
+		if v, ok := current[name]; !ok || !sameJSON(raw, v) {
+			unsupported = append(unsupported, name)
+		}
+	}
+	if len(unsupported) > 0 {
+		sort.Strings(unsupported)
+		log.Warn("session-set: not supported: ", unsupported)
+		return JsonMap{}, "not supported by Reflection: " + strings.Join(unsupported, ", ")
+	}
+	return JsonMap{}, "success"
+}
+
+// QueueMove maps Transmission's queue moves onto qBittorrent's priorities.
+// qBittorrent refuses them unless torrent queueing is on.
+func QueueMove(method string, args json.RawMessage) (JsonMap, string) {
+	if !qBTConn.GetPreferences().Queueing_enabled {
+		return JsonMap{}, "qBittorrent's torrent queueing is turned off; turn it on in qBittorrent to change the queue order"
+	}
+	endpoint := map[string]string{
+		"queue-move-top":    "torrents/topPrio",
+		"queue-move-up":     "torrents/increasePrio",
+		"queue-move-down":   "torrents/decreasePrio",
+		"queue-move-bottom": "torrents/bottomPrio",
+	}[method]
+	qBTConn.PostWithHashes(endpoint, parseActionArgument(args))
+	return JsonMap{}, "success"
 }

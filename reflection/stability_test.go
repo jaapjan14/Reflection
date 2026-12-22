@@ -89,8 +89,8 @@ func TestBadRequestIsRejectedNotCrashed(t *testing.T) {
 
 func TestUnsupportedMethodSaysSo(t *testing.T) {
 	srv := startFake(t, &fakeQBT{}, 5*time.Second)
-	code, out := rpc(t, srv, `{"method":"session-set","arguments":{}}`)
-	if code != 200 || out["result"] != "method not supported by Reflection: session-set" {
+	code, out := rpc(t, srv, `{"method":"port-test","arguments":{}}`)
+	if code != 200 || out["result"] != "method not supported by Reflection: port-test" {
 		t.Errorf("got %d %v", code, out)
 	}
 }

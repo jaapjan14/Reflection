@@ -35,6 +35,14 @@ type TorrentInfo struct {
 	Save_path      string  //	Torrent save path
 	Added_on       int64
 	Completion_on  int64 //   Torrent completion time
+
+	Up_limit                    int64   //	Upload limit, bytes/s (0 or -1 = unlimited)
+	Dl_limit                    int64   //	Download limit, bytes/s (0 or -1 = unlimited)
+	Ratio_limit                 float64 //	-2 = use global, -1 = unlimited
+	Seeding_time_limit          int     //	Minutes; -2 = global, -1 = unlimited
+	Inactive_seeding_time_limit int     //	Minutes; -2 = global, -1 = unlimited
+	Share_limits_mode           string  //	e.g. "Default"
+	Share_limit_action          string  //	e.g. "Default"
 }
 
 type PeerInfo struct {
@@ -163,8 +171,8 @@ type Preferences struct {
 	Enable_utp                     bool        //	True if uTP protocol should be enabled; this option is only available in qBittorent built against libtorrent version 0.16.X and higher
 	Limit_utp_rate                 bool        //	True if [du]l_limit should be applied to uTP connections; this option is only available in qBittorent built against libtorrent version 0.16.X and higher
 	Limit_tcp_overhead             bool        //	True if [du]l_limit should be applied to estimated TCP overhead (service data: e.g. packet headers)
-	Alt_dl_limit                   int         //	Alternative global download speed limit in KiB/s
-	Alt_up_limit                   int         //	Alternative global upload speed limit in KiB/s
+	Alt_dl_limit                   int         //	Alternative global download speed limit in B/s; 0 = no limit
+	Alt_up_limit                   int         //	Alternative global upload speed limit in B/s; 0 = no limit
 	Scheduler_enabled              bool        //	True if alternative limits should be applied according to schedule
 	Schedule_from_hour             int         //	Scheduler starting hour
 	Schedule_from_min              int         //	Scheduler starting minute
