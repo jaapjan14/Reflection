@@ -43,6 +43,12 @@ type TorrentInfo struct {
 	Inactive_seeding_time_limit int     //	Minutes; -2 = global, -1 = unlimited
 	Share_limits_mode           string  //	e.g. "Default"
 	Share_limit_action          string  //	e.g. "Default"
+
+	// qBittorrent keeps the state at e.g. "stalledUP" when a tracker fails;
+	// these flags are the only sign of it in the torrent list.
+	Has_tracker_error        bool
+	Has_tracker_warning      bool
+	Has_other_announce_error bool
 }
 
 type PeerInfo struct {

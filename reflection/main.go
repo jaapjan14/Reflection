@@ -172,7 +172,7 @@ func MapTorrentList(dst JsonMap, src *qBT.TorrentInfo) {
 	} else {
 		dst["recheckProgress"] = 0
 	}
-	dst["error"] = qBTStateToTransmissionError(src.State)
+	dst["error"], dst["errorString"] = torrentError(src)
 	dst["isStalled"] = qBTStateToTransmissionStalled(src.State)
 	dst["percentDone"] = src.Progress
 	dst["peersGettingFromUs"] = src.Num_leechs
@@ -215,6 +215,8 @@ func MapTorrentList(dst JsonMap, src *qBT.TorrentInfo) {
 }
 
 const TR_STAT_OK = 0
+const TR_STAT_TRACKER_WARNING = 1
+const TR_STAT_TRACKER_ERROR = 2
 const TR_STATUS_LOCAL_ERROR = 3
 
 func qBTStateToTransmissionError(state string) int {
@@ -223,6 +225,45 @@ func qBTStateToTransmissionError(state string) int {
 	} else {
 		return TR_STAT_OK // TR_STAT_OK
 	}
+}
+
+// torrentError gives Transmission's error code and a general description.
+// TorrentGet replaces the description with the tracker's own message.
+func torrentError(src *qBT.TorrentInfo) (int, string) {
+	if code := qBTStateToTransmissionError(src.State); code != TR_STAT_OK {
+		if src.State == "missingFiles" {
+			return code, "Files are missing"
+		}
+		return code, "qBittorrent reports an error for this torrent"
+	}
+	switch {
+	case src.Has_tracker_error:
+		return TR_STAT_TRACKER_ERROR, "Tracker error"
+	case src.Has_other_announce_error:
+		return TR_STAT_TRACKER_ERROR, "Tracker is not working"
+	case src.Has_tracker_warning:
+		return TR_STAT_TRACKER_WARNING, "Tracker warning"
+	}
+	return TR_STAT_OK, ""
+}
+
+// trackerMessage returns the message of the first failing tracker, or for a
+// mere warning the first message of any tracker ("" if there is none).
+func trackerMessage(trackers []qBT.PropertiesTrackers, code int) string {
+	for _, tracker := range trackers {
+		if isPseudoTracker(tracker.Url) || tracker.Msg == "" {
+			continue
+		}
+		if trackerFailed(tracker.Status) || code == TR_STAT_TRACKER_WARNING {
+			return tracker.Msg
+		}
+	}
+	return ""
+}
+
+// trackerFailed: 4 = not working, 5 = tracker error, 6 = unreachable.
+func trackerFailed(status int) bool {
+	return status >= 4 && status <= 6
 }
 
 func qBTStateToTransmissionStalled(state string) bool {
@@ -431,8 +472,11 @@ func MapPropsTrackerStats(dst JsonMap, trackers []qBT.PropertiesTrackers, torren
 		stat["downloadCount"] = torrentInfo.Num_complete                                      // TODO: Find a more accurate source
 		stat["lastAnnouncePeerCount"] = torrentInfo.Num_complete + torrentInfo.Num_incomplete // TODO: Is it correct?
 		stat["lastAnnounceResult"] = decodeTrackerStatus(value.Status)
+		if trackerFailed(value.Status) && value.Msg != "" {
+			stat["lastAnnounceResult"] = value.Msg
+		}
 		stat["lastAnnounceSucceeded"] = value.Status == 2
-		stat["hasAnnounced"] = value.Status == 2
+		stat["hasAnnounced"] = value.Status == 2 || trackerFailed(value.Status)
 		stat["id"] = id
 		stat["scrape"] = ""
 		stat["tier"] = 0 // TODO
@@ -455,6 +499,10 @@ func decodeTrackerStatus(status int) string {
 		return "Tracker is updating"
 	case 4:
 		return "Tracker has been contacted, but it is not working (or doesn't send proper replies)"
+	case 5:
+		return "Tracker returned an error"
+	case 6:
+		return "Tracker is unreachable"
 	default:
 		return "Unknown status"
 	}
@@ -496,6 +544,9 @@ func MapPropsFiles(dst JsonMap, filesInfo []qBT.PropertiesFiles) {
 var propsCache = Cache{Timeout: 15 * time.Second}
 var trackersCache = Cache{Timeout: 15 * time.Second}
 
+// One extra request per failing torrent, so keep the messages for longer.
+var trackerMessageCache = Cache{Timeout: 60 * time.Second}
+
 func TorrentGet(args json.RawMessage) (JsonMap, string) {
 	var req transmission.GetRequest
 	err := json.Unmarshal(args, &req)
@@ -510,6 +561,7 @@ func TorrentGet(args json.RawMessage) (JsonMap, string) {
 	peersNeeded := false
 	propsGeneralNeeded := false
 	piecesNeeded := false
+	errorStringNeeded := Any(fields, "errorString")
 	for _, field := range fields {
 		additionalRequestsNeeded := true
 		switch field {
@@ -560,6 +612,16 @@ func TorrentGet(args json.RawMessage) (JsonMap, string) {
 				trackers := qBTConn.GetPropsTrackers(hash)
 				MapPropsTrackers(dest, trackers)
 				MapPropsTrackerStats(dest, trackers, torrentItem)
+			})
+		}
+		if code := translated["error"]; errorStringNeeded &&
+			(code == TR_STAT_TRACKER_ERROR || code == TR_STAT_TRACKER_WARNING) {
+			general := translated["errorString"]
+			trackerMessageCache.GetOrFill(hash, translated, true, func(dest JsonMap) {
+				dest["errorString"] = general
+				if msg := trackerMessage(qBTConn.GetPropsTrackers(hash), code.(int)); msg != "" {
+					dest["errorString"] = EscapeString(msg)
+				}
 			})
 		}
 		if piecesNeeded {

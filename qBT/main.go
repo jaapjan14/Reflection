@@ -130,8 +130,8 @@ func (list *TorrentsList) GetActive() (resp TorrentInfoList) {
 }
 
 func (list *TorrentsList) GetRemoved() (removed []ID) {
-	list.mutex.RLock()
-	defer list.mutex.RUnlock()
+	list.mutex.Lock() // maintainListOfDeleted below changes the map
+	defer list.mutex.Unlock()
 
 	removed = make([]ID, 0, len(list.deleted))
 	for id, additionTime := range list.deleted {
@@ -244,9 +244,21 @@ func (q *Connection) UpdateCachedTorrentsList() (added, deleted TorrentInfoList)
 
 	torrentsList.rid = mainDataCache.Rid
 	now := time.Now()
+	remove := func(hash Hash) {
+		if torrent, exists := torrentsList.items[hash]; exists {
+			deleted = append(deleted, torrent)
+			delete(torrentsList.items, hash)
+			delete(torrentsList.activity, hash)
+		}
+	}
 	for _, deletedHash := range mainDataCache.Torrents_removed {
-		deleted = append(deleted, torrentsList.items[deletedHash])
-		delete(torrentsList.items, deletedHash)
+		remove(deletedHash)
+	}
+	if mainDataCache.Full_update && mainDataCache.Torrents == nil {
+		// A full list without torrents: qBittorrent has none.
+		for hash := range torrentsList.items {
+			remove(hash)
+		}
 	}
 
 	if mainDataCache.Torrents != nil {
@@ -259,6 +271,17 @@ func (q *Connection) UpdateCachedTorrentsList() (added, deleted TorrentInfoList)
 
 		err = json.Unmarshal(*mainDataCache.Torrents, &nativeTorrentsMap)
 		checkAndLog(err, *mainDataCache.Torrents)
+
+		if mainDataCache.Full_update {
+			// A full list replaces what we knew (new session, qBittorrent
+			// restart). It has no torrents_removed, so anything missing from
+			// it was removed in the meantime.
+			for hash := range torrentsList.items {
+				if _, exists := nativeTorrentsMap[hash]; !exists {
+					remove(hash)
+				}
+			}
+		}
 
 		for _, hashString := range orderedTorrentsMap.Keys() {
 			hash := Hash(hashString)
@@ -516,7 +539,37 @@ func (q *Connection) send(method, url, contentType string, payload []byte) (int,
 	defer resp.Body.Close()
 	data, err := ioutil.ReadAll(resp.Body)
 	check(err)
+	q.adoptSessionCookie(resp.Cookies())
 	return resp.StatusCode, data
+}
+
+// adoptSessionCookie switches to the session cookie of a normal response.
+// Sessions end after an idle timeout, and qBittorrent 5.3 also drops the least
+// recently used one when there are too many (15 by default). If our address is
+// in its auth bypass whitelist, qBittorrent then does not answer 403: it
+// silently starts a new session.
+// Without its cookie every request would get yet another new session, and
+// sync/maindata would send the full list each time.
+func (q *Connection) adoptSessionCookie(cookies []*http.Cookie) {
+	sid := sessionCookie(cookies)
+	if sid.Name == "" || sid.Value == "" || sid.MaxAge < 0 {
+		return
+	}
+	q.authMu.Lock()
+	defer q.authMu.Unlock()
+	if q.auth.LoggedIn {
+		q.auth.Cookie = sid
+	}
+}
+
+// sessionCookie returns the first cookie whose name contains SID, if any.
+func sessionCookie(cookies []*http.Cookie) http.Cookie {
+	for _, c := range cookies {
+		if c != nil && strings.Contains(strings.ToUpper(c.Name), "SID") {
+			return *c
+		}
+	}
+	return http.Cookie{}
 }
 
 func (q *Connection) currentCookie() http.Cookie {
@@ -566,13 +619,7 @@ func (q *Connection) Login(username, password string) bool {
 // the client's address is in the auth bypass whitelist. The cookie name may
 // also differ (e.g. QBT_SID_<port>), so take any cookie whose name contains SID.
 func loginResult(status int, body []byte, cookies []*http.Cookie) (bool, http.Cookie) {
-	var sid http.Cookie
-	for _, c := range cookies {
-		if c != nil && strings.Contains(strings.ToUpper(c.Name), "SID") {
-			sid = *c
-			break
-		}
-	}
+	sid := sessionCookie(cookies)
 	text := strings.TrimSpace(string(body))
 	switch {
 	case status == http.StatusNoContent:
